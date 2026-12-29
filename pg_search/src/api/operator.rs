@@ -31,6 +31,7 @@ use crate::api::FieldName;
 use crate::index::mvcc::MvccSatisfies;
 use crate::index::reader::index::SearchIndexReader;
 use crate::nodecast;
+use crate::postgres::orca::is_orca_root;
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::utils::{locate_bm25_index_from_heaprel, ToPalloc};
 use crate::postgres::var::{find_one_var_and_fieldname, find_var_relation, VarContext};
@@ -405,7 +406,7 @@ where
     ExecRewrite: FnOnce(Option<FieldName>, *mut pg_sys::Node) -> pg_sys::FuncExpr,
 {
     let srs = nodecast!(SupportRequestSimplify, T_SupportRequestSimplify, arg)?;
-    if (*srs).root.is_null() {
+    if (*srs).root.is_null() || is_orca_root((*srs).root) {
         return None;
     }
     let search_query_input_typoid = searchqueryinput_typoid();

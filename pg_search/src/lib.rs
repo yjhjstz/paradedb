@@ -93,6 +93,8 @@ pub unsafe extern "C-unwind" fn _PG_init() {
 
     PREV_EXECUTOR_START_HOOK = pg_sys::ExecutorStart_hook;
     pg_sys::ExecutorStart_hook = Some(pg_search_executor_start);
+
+    postgres::orca::register();
 }
 
 #[pg_extern]

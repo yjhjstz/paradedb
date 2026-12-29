@@ -44,6 +44,7 @@ pub mod datetime;
 pub mod fake_aminsertcleanup;
 pub mod heap;
 pub mod index;
+pub mod orca;
 mod parallel;
 pub mod rel;
 pub mod spinlock;

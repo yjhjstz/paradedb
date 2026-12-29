@@ -30,6 +30,7 @@ env -u PGDATABASE -u PGHOST -u PGPORT -u PGUSER \
   partitioned_analyze \
   motion_check \
   outer_reference \
+  orca_fallback \
   aggregate-udf \
   aggregate \
   boost \
