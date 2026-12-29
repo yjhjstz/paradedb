@@ -18,6 +18,7 @@
 use crate::api::HashMap;
 use crate::postgres::build::is_bm25_index;
 use crate::postgres::spinlock::Spinlock;
+use crate::postgres::storage::metadata::MetaPage;
 use crate::query::SearchQueryInput;
 use pgrx::*;
 use rel::PgSearchRelation;
@@ -125,9 +126,12 @@ pub fn rel_get_bm25_index(
         return None;
     }
 
+    // Don't plan with an index that has to be rebuilt.  Queries that need it will raise an error
+    // when they run, but all others still work.
     let rel = PgSearchRelation::with_lock(relid, pg_sys::AccessShareLock as _);
     rel.indices(pg_sys::AccessShareLock as _)
         .find(is_bm25_index)
+        .filter(MetaPage::is_usable)
         .map(|index| (rel, index))
 }
 

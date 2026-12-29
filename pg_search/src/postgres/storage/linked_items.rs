@@ -254,6 +254,8 @@ impl<T: From<PgItem> + Into<PgItem> + Debug + Clone + MVCCEntry> LinkedItemList<
                     .page_mut()
                     .special_mut::<BM25PageSpecialData>()
                     .next_blockno = blockno;
+                // it must be out of the list before it can be reused
+                previous_buffer.log_changes();
 
                 // return it to the FSM. Doing so will also drop the lock, but we are still
                 // holding the lock on the previous page, so hand-over-hand is ensured.
@@ -317,6 +319,8 @@ impl<T: From<PgItem> + Into<PgItem> + Debug + Clone + MVCCEntry> LinkedItemList<
                     let mut new_page = self.bman.new_buffer();
                     let new_blockno = new_page.number();
                     new_page.init_page();
+                    // the new block must be valid before this one links to it
+                    new_page.log_changes();
 
                     let special = page.special_mut::<BM25PageSpecialData>();
                     special.next_blockno = new_blockno;

@@ -1,9 +1,9 @@
 use crate::postgres::rel::PgSearchRelation;
 use crate::postgres::storage::block::{BM25PageSpecialData, PgItem};
 use crate::postgres::storage::fsm::FreeSpaceManager;
-use crate::postgres::storage::metadata::MetaPage;
+use crate::postgres::storage::metadata::{reindex_required, MetaPage};
 use crate::postgres::storage::utils::{extend_by_one_buffer, BM25Page, RelationBufferAccess};
-use pgrx::pg_sys;
+use pgrx::{pg_sys, PgMemoryContexts};
 
 /// A module to help with tracking when/where blocks are acquired and released.
 ///
@@ -177,6 +177,14 @@ impl Buffer {
         Self { pg_buffer }
     }
 
+    /// Open a buffer without checking that it holds a valid page.
+    pub fn open(rel: &PgSearchRelation, blockno: pg_sys::BlockNumber) -> Self {
+        let pg_buffer =
+            RelationBufferAccess::open(rel).get_buffer(blockno, Some(pg_sys::BUFFER_LOCK_SHARE));
+        block_tracker::track!(Read, pg_buffer);
+        Self::new(pg_buffer)
+    }
+
     pub fn page(&self) -> Page {
         let pg_page = unsafe { pg_sys::BufferGetPage(self.pg_buffer) };
         Page {
@@ -194,25 +202,100 @@ impl Buffer {
     }
 }
 
+/// An exclusively locked buffer whose changes are written to the WAL.
+///
+/// Changes are made to a private copy of the page.  [`BufferMut::log_changes`], which also runs on
+/// drop, writes them to the WAL and applies them to the shared buffer in one step.
+///
+/// Every buffer gets a WAL record of its own, so recovery can stop between the records of an
+/// operation that touches several pages.  Such operations must log their changes in an order that
+/// leaves the index intact at every point in between:
+///
+/// - a block has to be initialized before another one links to it
+/// - a block has to be unlinked before it goes back to the [`FreeSpaceManager`]
+///
+/// Losing track of a block is fine, that only wastes its space.
 #[derive(Debug)]
 pub struct BufferMut {
     dirty: bool,
+    pending: Option<PendingChanges>,
+    opened_while_panicking: bool,
     inner: Buffer,
+    rel: PgSearchRelation,
+}
+
+/// A WAL record in the making and the copy of the page that it will be computed from.
+#[derive(Debug)]
+struct PendingChanges {
+    state: *mut pg_sys::GenericXLogState,
+    pg_page: pg_sys::Page,
 }
 
 impl Drop for BufferMut {
     fn drop(&mut self) {
-        unsafe {
-            if crate::postgres::utils::IsTransactionState() && self.dirty {
-                pg_sys::MarkBufferDirty(self.inner.pg_buffer);
-            }
+        if !unsafe { crate::postgres::utils::IsTransactionState() } {
+            return;
         }
+
+        // Don't write a page that we were still in the middle of changing when something failed.
+        // Buffers opened by the cleanup that runs during unwinding are not affected by that.
+        if std::thread::panicking() && !self.opened_while_panicking {
+            self.dirty = false;
+        }
+        self.log_changes();
     }
 }
 
 impl BufferMut {
+    fn new(pg_buffer: pg_sys::Buffer, rel: &PgSearchRelation) -> Self {
+        Self {
+            dirty: false,
+            pending: None,
+            opened_while_panicking: std::thread::panicking(),
+            inner: Buffer { pg_buffer },
+            rel: rel.clone(),
+        }
+    }
+
+    /// Write the changes made so far to the WAL and apply them to the shared buffer, which remains
+    /// locked.
+    pub fn log_changes(&mut self) {
+        let Some(PendingChanges { state, .. }) = self.pending.take() else {
+            return;
+        };
+        unsafe {
+            if std::mem::take(&mut self.dirty) {
+                // only writes WAL if the index needs it, i.e. not for unlogged and temporary ones
+                pg_sys::GenericXLogFinish(state);
+            } else {
+                pg_sys::GenericXLogAbort(state);
+            }
+        }
+    }
+
+    /// The private copy of the page, which is made when it's first needed.
+    fn pending_page(&mut self, flags: u32) -> pg_sys::Page {
+        self.pending
+            .get_or_insert_with(|| unsafe {
+                // we might outlive the current memory context, but never the transaction
+                PgMemoryContexts::TopTransactionContext.switch_to(|_| {
+                    let state = pg_sys::GenericXLogStart(self.rel.as_ptr());
+                    let pg_page = pg_sys::GenericXLogRegisterBuffer(
+                        state,
+                        self.inner.pg_buffer,
+                        flags as i32,
+                    );
+                    PendingChanges { state, pg_page }
+                })
+            })
+            .pg_page
+    }
+
     pub fn init_page(&mut self) -> PageMut {
         let page_size = self.page_size();
+
+        // there's no point in comparing the page to whatever it was used for before
+        self.pending_page(pg_sys::GENERIC_XLOG_FULL_IMAGE);
         let page = self.page_mut();
         page.buffer.dirty = true;
         unsafe {
@@ -225,18 +308,20 @@ impl BufferMut {
         page
     }
 
-    #[allow(dead_code)]
+    /// The page including any changes that haven't been logged yet.
     pub fn page(&self) -> Page {
-        unsafe {
-            Page {
-                pg_page: pg_sys::BufferGetPage(self.inner.pg_buffer),
-                _buffer: &self.inner,
-            }
+        let pg_page = match &self.pending {
+            Some(pending) => pending.pg_page,
+            None => unsafe { pg_sys::BufferGetPage(self.inner.pg_buffer) },
+        };
+        Page {
+            pg_page,
+            _buffer: &self.inner,
         }
     }
 
     pub fn page_mut(&mut self) -> PageMut {
-        let pg_page = unsafe { pg_sys::BufferGetPage(self.inner.pg_buffer) };
+        let pg_page = self.pending_page(0);
         PageMut {
             buffer: self,
             pg_page,
@@ -298,6 +383,11 @@ impl Page<'_> {
 
     pub fn is_empty(&self) -> bool {
         unsafe { pg_sys::PageIsEmpty(self.pg_page) }
+    }
+
+    /// Has this page never been initialized?
+    pub fn is_new(&self) -> bool {
+        self.header().pd_upper == 0
     }
 
     pub fn max_offset_number(&self) -> pg_sys::OffsetNumber {
@@ -599,10 +689,7 @@ impl BufferManager {
             });
 
         block_tracker::track!(Write, pg_buffer);
-        BufferMut {
-            dirty: false,
-            inner: Buffer { pg_buffer },
-        }
+        BufferMut::new(pg_buffer, self.rbufacc.rel())
     }
 
     /// Like [`new_buffer`], but returns an iterator of buffers instead.
@@ -614,24 +701,19 @@ impl BufferManager {
         let new_buffers = self.rbufacc.new_buffers(needed);
 
         let rbufacc = self.rbufacc.clone();
+        let rel = self.rbufacc.rel().clone();
         fsm_blocknos
             .into_iter()
             .map(move |blockno| {
                 // buffers from the FSM need to get acquired and locked with an exclusive lock
                 let pg_buffer = rbufacc.get_buffer(blockno, Some(pg_sys::BUFFER_LOCK_EXCLUSIVE));
                 block_tracker::track!(Write, pg_buffer);
-                BufferMut {
-                    dirty: false,
-                    inner: Buffer { pg_buffer },
-                }
+                BufferMut::new(pg_buffer, rbufacc.rel())
             })
-            .chain(new_buffers.map(|pg_buffer| {
+            .chain(new_buffers.map(move |pg_buffer| {
                 // `new_buffers` are returned with an exclusive lock
                 block_tracker::track!(Write, pg_buffer);
-                BufferMut {
-                    dirty: false,
-                    inner: Buffer { pg_buffer },
-                }
+                BufferMut::new(pg_buffer, &rel)
             }))
     }
 
@@ -646,7 +728,19 @@ impl BufferManager {
             .rbufacc
             .get_buffer(blockno, Some(pg_sys::BUFFER_LOCK_SHARE));
         block_tracker::track!(Read, pg_buffer);
-        Buffer::new(pg_buffer)
+        let buffer = Buffer::new(pg_buffer);
+        self.check_initialized(&buffer);
+        buffer
+    }
+
+    /// Every block we can get to has been initialized.  If one hasn't, its contents never made it
+    /// to disk and following its links would lead anywhere.
+    fn check_initialized(&self, buffer: &Buffer) {
+        if buffer.page().is_new() {
+            let rel = self.rbufacc.rel();
+            let detail = format!("Block {} is empty.", buffer.number());
+            reindex_required(rel, "is damaged", &detail);
+        }
     }
 
     ///
@@ -666,10 +760,9 @@ impl BufferManager {
             .rbufacc
             .get_buffer(blockno, Some(pg_sys::BUFFER_LOCK_EXCLUSIVE));
         block_tracker::track!(Write, pg_buffer);
-        BufferMut {
-            dirty: false,
-            inner: Buffer::new(pg_buffer),
-        }
+        let buffer = BufferMut::new(pg_buffer, self.rbufacc.rel());
+        self.check_initialized(&buffer.inner);
+        buffer
     }
 
     ///
@@ -691,10 +784,7 @@ impl BufferManager {
             let pg_buffer = self.rbufacc.get_buffer(blockno, None);
             if pg_sys::ConditionalLockBuffer(pg_buffer) {
                 block_tracker::track!(Conditional, pg_buffer);
-                Some(BufferMut {
-                    dirty: false,
-                    inner: Buffer::new(pg_buffer),
-                })
+                Some(BufferMut::new(pg_buffer, self.rbufacc.rel()))
             } else {
                 pg_sys::ReleaseBuffer(pg_buffer);
                 None
@@ -707,10 +797,7 @@ impl BufferManager {
             let pg_buffer = self.rbufacc.get_buffer(blockno, None);
             block_tracker::track!(Cleanup, pg_buffer);
             pg_sys::LockBufferForCleanup(pg_buffer);
-            BufferMut {
-                dirty: false,
-                inner: Buffer::new(pg_buffer),
-            }
+            BufferMut::new(pg_buffer, self.rbufacc.rel())
         }
     }
 
@@ -722,10 +809,7 @@ impl BufferManager {
             let pg_buffer = self.rbufacc.get_buffer(blockno, None);
             if pg_sys::ConditionalLockBufferForCleanup(pg_buffer) {
                 block_tracker::track!(ConditionalCleanup, pg_buffer);
-                Some(BufferMut {
-                    dirty: false,
-                    inner: Buffer::new(pg_buffer),
-                })
+                Some(BufferMut::new(pg_buffer, self.rbufacc.rel()))
             } else {
                 pg_sys::ReleaseBuffer(pg_buffer);
                 None
@@ -747,10 +831,7 @@ pub fn init_new_buffer(rel: &PgSearchRelation) -> BufferMut {
         pg_sys::UnlockRelationForExtension(rel.as_ptr(), pg_sys::ExclusiveLock as _);
 
         pg_sys::LockBuffer(pg_buffer, pg_sys::BUFFER_LOCK_EXCLUSIVE as _);
-        let mut buffer = BufferMut {
-            dirty: false,
-            inner: Buffer { pg_buffer },
-        };
+        let mut buffer = BufferMut::new(pg_buffer, rel);
         let mut page = buffer.init_page();
         let special = page.special_mut::<BM25PageSpecialData>();
         special.next_blockno = pg_sys::InvalidBlockNumber;

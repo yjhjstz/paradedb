@@ -23,7 +23,8 @@ use crate::postgres::storage::buffer::{
 use crate::postgres::storage::fsm::FreeSpaceManager;
 use crate::postgres::storage::merge::{MergeLock, VacuumList, VacuumSentinel};
 use crate::postgres::storage::{LinkedBytesList, LinkedItemList};
-use pgrx::pg_sys;
+use pgrx::pg_sys::panic::ErrorReport;
+use pgrx::{function_name, pg_sys, PgLogLevel, PgSqlErrorCode};
 
 /// The metadata stored on the [`Metadata`] page
 #[derive(Debug, Copy, Clone)]
@@ -56,6 +57,30 @@ pub struct MetaPageData {
 
     /// The block where our FSM starts
     fsm: pg_sys::BlockNumber,
+
+    /// See [`INDEX_VERSION`]
+    version: u32,
+}
+
+/// The version of the index format, which tells an index apart that has to be rebuilt.
+///
+/// - 0: not WAL-logged.  Such an index may be out of sync with its table after a crash, and on a
+///   mirror or standby it is incomplete or missing.
+/// - 1: WAL-logged from the start.
+const INDEX_VERSION: u32 = 1;
+
+/// Raise an error for an index that can't be used until it's rebuilt.
+pub fn reindex_required(indexrel: &PgSearchRelation, problem: &str, detail: &str) -> ! {
+    let name = pgrx::spi::quote_qualified_identifier(indexrel.namespace(), indexrel.name());
+    ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_INDEX_CORRUPTED,
+        format!("bm25 index {name} {problem}"),
+        function_name!(),
+    )
+    .set_detail(detail)
+    .set_hint(format!("Run \"REINDEX INDEX {name};\"."))
+    .report(PgLogLevel::ERROR);
+    unreachable!()
 }
 
 /// Provides read access to the metadata page
@@ -92,14 +117,52 @@ impl MetaPage {
             metadata.settings_start = LinkedBytesList::create_without_fsm(indexrel);
             metadata.segment_metas_start =
                 LinkedItemList::<SegmentMetaEntry>::create_without_fsm(indexrel);
+            metadata.version = INDEX_VERSION;
+        }
+    }
+
+    /// Can this index be used, or does it have to be rebuilt first?
+    ///
+    /// [`MetaPage::open`] raises an error in the latter case.  This is for callers that can do
+    /// without the index.
+    pub fn is_usable(indexrel: &PgSearchRelation) -> bool {
+        if indexrel.relkind() == pg_sys::RELKIND_PARTITIONED_INDEX {
+            // has no storage of its own
+            return true;
+        }
+        if Self::is_missing(indexrel) {
+            return false;
+        }
+        let buffer = Buffer::open(indexrel, METAPAGE);
+        let page = buffer.page();
+        !page.is_new() && page.contents::<MetaPageData>().version == INDEX_VERSION
+    }
+
+    fn is_missing(indexrel: &PgSearchRelation) -> bool {
+        unsafe {
+            pg_sys::RelationGetNumberOfBlocksInFork(
+                indexrel.as_ptr(),
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+            ) == 0
         }
     }
 
     pub fn open(indexrel: &PgSearchRelation) -> Self {
+        if Self::is_missing(indexrel) {
+            reindex_required(indexrel, "is damaged", "The index is empty.");
+        }
+
         let mut bman = BufferManager::new(indexrel);
         let buffer = bman.get_buffer(METAPAGE);
         let page = buffer.page();
         let metadata = page.contents::<MetaPageData>();
+        if metadata.version != INDEX_VERSION {
+            reindex_required(
+                indexrel,
+                "must be rebuilt",
+                "It was built by a version of pg_search that did not write indexes to the WAL, so it may not match its table.",
+            );
+        }
 
         // Skip create_index_list because it doesn't need to be initialized yet
         //

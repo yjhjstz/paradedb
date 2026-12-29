@@ -50,16 +50,18 @@ impl MergeLock {
     pub unsafe fn acquire(indexrel: &PgSearchRelation, block_number: pg_sys::BlockNumber) -> Self {
         let mut bman = BufferManager::new(indexrel);
         let mut buffer = bman.get_buffer_mut(block_number);
-        let mut page = buffer.page_mut();
-        let metadata = page.contents_mut::<MergeLockData>();
+        let mut data = buffer.page().contents::<MergeLockData>();
 
-        if !block_number_is_valid(metadata.merge_list) {
-            metadata.merge_list =
+        // only change the page if we have to, as that gets WAL-logged
+        if !block_number_is_valid(data.merge_list) {
+            data.merge_list =
                 LinkedItemList::<MergeEntry>::create_with_fsm(indexrel).get_header_blockno();
+            *buffer.page_mut().contents_mut::<MergeLockData>() = data;
+            buffer.log_changes();
         }
 
         MergeLock {
-            data: *metadata,
+            data,
             _buffer: buffer,
             bman,
         }
@@ -139,13 +141,16 @@ impl VacuumList {
                     page = buffer.page_mut();
                 } else {
                     // make a new next block and link it in
-                    let next_buffer = bman.new_buffer();
+                    let mut next_buffer = bman.new_buffer();
+                    next_buffer.init_page();
+                    // the new block must be valid before this one links to it
+                    next_buffer.log_changes();
                     let special = page.special_mut::<BM25PageSpecialData>();
                     special.next_blockno = next_buffer.number();
 
                     // switch to it
                     buffer = next_buffer;
-                    page = buffer.init_page();
+                    page = buffer.page_mut();
                 }
 
                 contents = page.contents_mut::<VacuumListData>();
