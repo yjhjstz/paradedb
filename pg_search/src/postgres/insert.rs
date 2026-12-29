@@ -75,9 +75,15 @@ unsafe fn init_insert_state(
     index_relation: pg_sys::Relation,
     index_info: &mut pg_sys::IndexInfo,
 ) -> &'static mut InsertState {
-    use crate::postgres::fake_aminsertcleanup::{get_insert_state, push_insert_state};
+    use crate::postgres::fake_aminsertcleanup::{
+        finish_insert_state, get_insert_state, push_insert_state,
+    };
 
     if index_info.ii_AmCache.is_null() {
+        // The current statement may have opened, and inserted into, this index before.  VACUUM does
+        // so for every segment file of an append-only table that it compacts.
+        finish_insert_state((*index_relation).rd_id);
+
         let index_relation = PgSearchRelation::from_pg(index_relation);
         let state = InsertState::new(&index_relation)
             .expect("should be able to open new SearchIndex for writing");

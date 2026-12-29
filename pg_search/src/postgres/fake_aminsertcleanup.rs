@@ -68,6 +68,19 @@ pub unsafe fn push_insert_state(insert_state: InsertState) {
     };
 }
 
+/// Commit what the current statement has inserted into the index so far, if anything.
+///
+/// This is what happens in pg17+ whenever an index is closed after inserting into it.
+pub unsafe fn finish_insert_state(indexrelid: pg_sys::Oid) {
+    let insert_state = EXECUTOR_RUN_STACK
+        .last_mut()
+        .and_then(|entry| entry.as_mut())
+        .and_then(|entry| entry.active.remove(&indexrelid));
+    if let Some(insert_state) = insert_state {
+        paradedb_aminsertcleanup(insert_state.writer);
+    }
+}
+
 pub unsafe fn register() {
     static mut PREV_PROCESS_UTILITY_HOOK: pg_sys::ProcessUtility_hook_type = None;
     static mut PREV_EXECUTOR_RUN_HOOK: pg_sys::ExecutorRun_hook_type = None;

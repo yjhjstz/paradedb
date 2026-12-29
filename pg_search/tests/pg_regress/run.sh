@@ -31,6 +31,7 @@ env -u PGDATABASE -u PGHOST -u PGPORT -u PGUSER \
   motion_check \
   outer_reference \
   wal_logging \
+  ao_vacuum_segfiles \
   aggregate-udf \
   aggregate \
   boost \
